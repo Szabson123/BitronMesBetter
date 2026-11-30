@@ -478,12 +478,7 @@ def create_new_pallet(pg_conn: psycopg.Connection, records: list[dict], product:
                 barcode = row.get("barcode")
 
                 if sub_id > 0 and barcode and barcode.strip():
-                    report_res = row.get("reportresult")
-                    confirm_res = row.get("confirmresult")
-
-                    final_res = confirm_res if confirm_res is not None else report_res
-
-                    aoi_pass = (final_res == 0) if final_res is not None else False
+                    aoi_pass = aoi_result_is_pass(row)
 
                     sn_entries.append((
                         pallet_id,
@@ -526,28 +521,73 @@ def get_latest_db_board_id_for_product(cur: psycopg.Cursor, product_host: str) -
     return row["max_id"] if isinstance(row, dict) else row[0]
 
 
-def process_single_database(pg_conn: psycopg.Connection, db_key: str, db_config: dict, last_db_board_id: int):
-    query = """
-        SELECT 
-            bc.dbboardid, 
-            bc.subboardid, 
-            bc.barcode, 
-            b.testtime, 
-            b.reportresult, 
-            b.confirmresult 
-        FROM aoidatav4.t_barcodes bc 
-        JOIN aoidatav4.t_boards b ON bc.dbboardid = b.dbboardid
-        WHERE b.dbboardid > %s
-        ORDER BY b.dbboardid ASC
-        LIMIT 500;
+def fetch_aoi_records(cursor, last_db_board_id: int, limit: int = 500, newest_first: bool = False) -> list[dict]:
     """
+    Pobiera dane AOI w formacie wierszy (dbboardid, subboardid, barcode, testtime, reportresult, confirmresult):
+      - subboardid = 0  -> paleta (t_barcodes, wynik całej płyty z t_boards)
+      - subboardid > 0  -> SN z własnym wynikiem z t_subboards (confirmresult jest najważniejszy)
+    1 = fail, 0 = pass.
+    """
+    order = "DESC" if newest_first else "ASC"
+    cursor.execute(
+        f"""
+        SELECT b.dbboardid, b.testtime, b.reportresult, b.confirmresult, bc.barcode
+        FROM aoidatav4.t_barcodes bc
+        JOIN aoidatav4.t_boards b ON bc.dbboardid = b.dbboardid
+            AND bc.subboardid = '0'
+        WHERE b.dbboardid > %s
+        ORDER BY b.dbboardid {order}
+        LIMIT %s;
+        """,
+        (last_db_board_id, limit),
+    )
+    pallets = cursor.fetchall()
+    if not pallets:
+        return []
+
+    board_ids = [p["dbboardid"] for p in pallets]
+    placeholders = ",".join(["%s"] * len(board_ids))
+    cursor.execute(
+        f"""
+        SELECT dbboardid, subboardid, barcode, testtime, reportresult, confirmresult
+        FROM aoidatav4.t_subboards
+        WHERE dbboardid IN ({placeholders})
+        ORDER BY dbboardid {order}, subboardid ASC;
+        """,
+        board_ids,
+    )
+    subs_by_board = defaultdict(list)
+    for s in cursor.fetchall():
+        subs_by_board[s["dbboardid"]].append(s)
+
+    records = []
+    for p in pallets:
+        records.append({
+            "dbboardid": p["dbboardid"],
+            "subboardid": 0,
+            "barcode": p["barcode"],
+            "testtime": p["testtime"],
+            "reportresult": p["reportresult"],
+            "confirmresult": p["confirmresult"],
+        })
+        records.extend(subs_by_board.get(p["dbboardid"], []))
+    return records
+
+
+def aoi_result_is_pass(row: dict) -> bool:
+    final_res = row.get("confirmresult")
+    if final_res is None:
+        final_res = row.get("reportresult")
+    return final_res == 0 if final_res is not None else False
+
+
+def process_single_database(pg_conn: psycopg.Connection, db_key: str, db_config: dict, last_db_board_id: int):
     host_identifier = db_config.get("host", db_key)
 
     try:
         with pymysql.connect(**db_config, cursorclass=DictCursor) as conn:
             with conn.cursor() as cursor:
-                cursor.execute(query, (last_db_board_id,))
-                records = cursor.fetchall()
+                records = fetch_aoi_records(cursor, last_db_board_id)
 
             if not records:
                 logger.info("[%s] Brak nowych wpisów (dbboardid > %s).", host_identifier, last_db_board_id)
@@ -613,6 +653,43 @@ def get_recent_aoi_boards():
             records = cursor.fetchall()
 
     return {"count": len(records), "data": records}
+
+
+@app.get("/mes/aidon/aoi/v2/")
+def get_recent_aoi_boards_v2(limit: int = 20, db: str = "aoi_metrology_aidon", after_id: int = 0):
+    """Podgląd danych AOI w nowym formacie (tylko odczyt, bez zapisu do Postgresa)."""
+    db_config = MYSQL_DATABASES.get(db)
+    if not db_config:
+        raise HTTPException(status_code=400, detail=f"Nieznana baza '{db}'. Dostępne: {list(MYSQL_DATABASES)}")
+    limit = max(1, min(limit, 500))
+
+    with pymysql.connect(**db_config, cursorclass=DictCursor) as conn:
+        with conn.cursor() as cursor:
+            records = fetch_aoi_records(cursor, after_id, limit=limit, newest_first=True)
+
+    pallets: dict[int, dict] = {}
+    for row in records:
+        if int(row["subboardid"]) == 0:
+            pallets[row["dbboardid"]] = {
+                "dbboardid": row["dbboardid"],
+                "pallet_number": (row["barcode"] or "").strip(),
+                "testtime": row["testtime"],
+                "reportresult": row["reportresult"],
+                "confirmresult": row["confirmresult"],
+                "aoi_pass": aoi_result_is_pass(row),
+                "boards": [],
+            }
+        elif row["dbboardid"] in pallets:
+            pallets[row["dbboardid"]]["boards"].append({
+                "place_num": int(row["subboardid"]),
+                "sn": (row["barcode"] or "").strip(),
+                "reportresult": row["reportresult"],
+                "confirmresult": row["confirmresult"],
+                "aoi_pass": aoi_result_is_pass(row),
+            })
+
+    data = list(pallets.values())
+    return {"count": len(data), "data": data}
 
 
 def extract_machine_id_from_details(details: str) -> Optional[str]:
