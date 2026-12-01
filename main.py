@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Depends, status, HTTPException, Response, Request
 from utils.collector_ends import main_util_collector_program_names
-from utils.received_data import extract_parts_info, log_received_data
+from utils.received_data import extract_parts_info, log_raw_request, log_received_data
 from utils.lighting_linked_serial import main_lighting_linked_serials
 from utils.check_bin import process_single_msn
 from utils.batery import main_util_batery_check
@@ -134,6 +134,8 @@ async def check_batery(request_data: BateryCheckRequest):
 @app.post('/mes/aidon-boxing/receive-data/')
 async def receive_data(request: Request):
     """Przyjmuje dowolny JSON, wyciąga idParts i msn i zapisuje je do osobnego pliku logu."""
+    await log_raw_request(request)  # debug: przed parsowaniem, żeby złapać też błędne body
+
     try:
         body = await request.json()
     except ValueError:
